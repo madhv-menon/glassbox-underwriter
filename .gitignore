@@ -1,0 +1,20 @@
+# Generated data (regenerate: python data/generate_synthetic_data.py)
+data/synthetic_transactions.json
+data/synthetic_summary.json
+
+# Trained artifacts (regenerate: python -m src.train_model)
+models/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.env
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+*.log
