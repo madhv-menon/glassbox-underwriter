@@ -14,7 +14,9 @@ from src.adverse_action import (
     map_shap_to_reasons,
     shap_dict_to_explainable,
 )
-from src.categorizer import TransactionCategorizer, normalize_description
+from pydantic import ValidationError
+
+from src.categorizer import TransactionCategorizer, normalize_description, parse_transaction_date
 from src.feature_engineering import compute_features
 from src.schemas import (
     AdverseActionReport,
@@ -22,6 +24,7 @@ from src.schemas import (
     FeatureSummary,
     ModelScore,
     TransactionCategory,
+    Transaction,
     TransactionNormalized,
     TransactionStatus,
 )
@@ -225,7 +228,7 @@ class TestAdverseAction:
         reasons1 = map_shap_to_reasons(shap_vals, feats)
         reasons2 = map_shap_to_reasons(shap_vals, feats)
         assert [r.key for r in reasons1] == [r.key for r in reasons2]
-        assert [r.ecoa_code for r in reasons1] == [r.ecoa_code for r in reasons1]
+        assert [r.ecoa_code for r in reasons1] == [r.ecoa_code for r in reasons2]
 
     def test_reason_ordering_by_shap(self):
         feats = default_features(
@@ -367,3 +370,168 @@ class TestIntegration:
         keys = [r.key for r in reasons]
         assert "expense_ratio" in keys
         assert "gambling" in keys
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Regression tests for review findings
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestDateParsing:
+    def test_ambiguous_slash_date_is_day_first(self):
+        # DD/MM convention (default): 05/06/2026 = 5 June, not 6 May
+        assert parse_transaction_date("05/06/2026") == date(2026, 6, 5)
+
+    def test_unambiguous_us_date_still_parses(self):
+        # Day 15 cannot be a month, so this must be MM/DD
+        assert parse_transaction_date("06/15/2026") == date(2026, 6, 15)
+
+    def test_indian_date_with_day_over_12_accepted_by_schema(self):
+        txn = Transaction(
+            transaction_id="x1", account_id="a1", raw_date="15/06/2026",
+            description="PAYROLL", amount=100.0, direction="credit",
+        )
+        assert txn.raw_date == "15/06/2026"
+
+
+class TestCategorizerFalsePositives:
+    def test_barber_is_not_dining(self):
+        cat = TransactionCategorizer()
+        assert cat.categorize("BARBER SHOP #12") == TransactionCategory.OTHER
+
+    def test_current_account_is_not_rent(self):
+        cat = TransactionCategorizer()
+        assert cat.categorize("CURRENT ACCOUNT FEE") == TransactionCategory.OTHER
+
+
+class TestVolatilityAndBalanceEdges:
+    def test_single_monthly_payday_is_not_max_volatility(self):
+        txns = [
+            make_txn(days_ago=3, amount=3000.0, description="PAYROLL", category=TransactionCategory.SALARY),
+            make_txn(days_ago=4, amount=-200.0),
+        ]
+        feats = compute_features(txns, reference_date=date(2026, 10, 15))
+        assert feats.income_volatility_30d == 0.0
+
+    def test_no_income_is_max_volatility(self):
+        txns = [make_txn(days_ago=3, amount=-200.0)]
+        feats = compute_features(txns, reference_date=date(2026, 10, 15))
+        assert feats.income_volatility_30d == 1.0
+
+    def test_avg_daily_balance_uses_last_balance_per_day(self):
+        txns = [
+            make_txn(days_ago=5, amount=-100.0, balance_after=100.0),
+            make_txn(days_ago=5, amount=-50.0, balance_after=300.0),   # same day, later
+            make_txn(days_ago=4, amount=-100.0, balance_after=500.0),
+        ]
+        feats = compute_features(txns, reference_date=date(2026, 10, 15))
+        # Daily lasts are 300 (Oct 10) and 500 (Oct 11) -> mean 400,
+        # not the per-transaction mean of 300.
+        assert feats.avg_daily_balance_30d == pytest.approx(400.0)
+        assert feats.balance_data_available_30d == 1
+
+    def test_missing_balances_flagged_unavailable(self):
+        txns = [make_txn(days_ago=3, amount=-100.0, balance_after=None)]
+        feats = compute_features(txns, reference_date=date(2026, 10, 15))
+        assert feats.balance_data_available_30d == 0
+
+
+class TestAdverseActionRegressions:
+    def test_missing_balance_data_gives_no_low_balance_reason(self):
+        feats = default_features(balance_data_available_30d=0, min_balance_30d=0.0)
+        reasons = map_shap_to_reasons({}, feats)
+        assert "low_min_balance" not in [r.key for r in reasons]
+
+    def test_reason_codes_are_deduplicated(self):
+        feats = default_features(
+            min_balance_30d=10.0,               # low_min_balance (39 / DLG-04)
+            n_cash_advance_txns_90d=2,          # cash_advance   (34 / DLG-03)
+            expense_ratio_30d=0.95,             # expense_ratio  (36 / DLG-01)
+            net_cash_flow_90d=-100.0,           # negative_cf    (38 / DLG-01)
+            total_income_30d=500.0,             # insuff. income (31 / DLG-01)
+        )
+        report = build_adverse_action_report(
+            borrower_id="b1", account_id="a1", application_date=date(2026, 10, 15),
+            score=ModelScore(probability_of_default=0.9, credit_score=355,
+                             risk_tier="high", monotonic_violation_check=True),
+            features=feats, shap_values={},
+        )
+        assert len(report.ecoa_reason_codes) == len(set(report.ecoa_reason_codes))
+        assert len(report.rbi_reason_codes) == len(set(report.rbi_reason_codes))
+        assert report.rbi_reason_codes.count("DLG-01") == 1
+
+    def test_affordability_reason_triggers_on_emi_ratio(self):
+        feats = default_features(emi_to_income_ratio=0.9)
+        reasons = map_shap_to_reasons({}, feats)
+        assert "affordability" in [r.key for r in reasons]
+
+    def test_denied_without_triggers_uses_generic_reason(self):
+        feats = default_features()  # nothing triggered
+        report = build_adverse_action_report(
+            borrower_id="b1", account_id="a1", application_date=date(2026, 10, 15),
+            score=ModelScore(probability_of_default=0.9, credit_score=355,
+                             risk_tier="high", monotonic_violation_check=True),
+            features=feats, shap_values={"total_income_30d": 0.5},
+        )
+        assert report.ecoa_reason_codes == ["42"]
+        assert "overall cash-flow profile" in report.primary_reason
+
+
+class TestSchemaEdgeCases:
+    def test_zero_amount_rejected(self):
+        with pytest.raises(ValidationError):
+            Transaction(
+                transaction_id="x1", account_id="a1", raw_date="2026-10-01",
+                description="PAYROLL", amount=0.0, direction="credit",
+            )
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# API integration (skipped until the model has been trained)
+# ═══════════════════════════════════════════════════════════════════════════
+
+from pathlib import Path as _Path
+
+_MODEL_PATH = _Path(__file__).resolve().parent.parent / "models" / "xgboost_model.joblib"
+
+
+@pytest.mark.skipif(not _MODEL_PATH.exists(), reason="model not trained yet")
+class TestAPI:
+    def _good_payload(self, loan_amount):
+        txns = []
+        for i, (d, amt, desc, mcc, bal) in enumerate([
+            ("2026-10-15", 4000.0, "PAYROLL ACME CORP", 1711, 5000.0),
+            ("2026-11-15", 4100.0, "PAYROLL ACME CORP", 1711, 6500.0),
+            ("2026-12-15", 4050.0, "PAYROLL ACME CORP", 1711, 8000.0),
+            ("2026-12-18", -300.0, "GROCERY STORE #123", 5411, 7700.0),
+            ("2026-12-20", -1200.0, "APARTMENT RENT", 7011, 6500.0),
+            ("2026-12-22", -120.0, "ELECTRIC COMPANY", 1011, 6380.0),
+        ]):
+            txns.append({
+                "transaction_id": f"g{i}", "account_id": "acc_good",
+                "raw_date": d, "description": desc, "amount": amt,
+                "direction": "credit" if amt >= 0 else "debit",
+                "mcc": mcc, "balance_after": bal,
+            })
+        return {"borrower_id": "b_good", "account_id": "acc_good",
+                "loan_amount_requested": loan_amount, "loan_term_months": 12,
+                "transactions": txns}
+
+    def test_health_and_affordability_gate(self):
+        from fastapi.testclient import TestClient
+        from src.api import app
+
+        with TestClient(app) as client:
+            health = client.get("/health")
+            assert health.status_code == 200
+            assert health.json()["model_loaded"] is True
+
+            # Same borrower, affordable loan -> not affordability-denied
+            ok = client.post("/underwrite", json=self._good_payload(20_000)).json()
+            assert ok["decision"] in {"approved", "manual_review"}
+            assert ok["metadata"]["emi_to_income_ratio"] < 0.75
+
+            # Same borrower, absurd loan -> affordability gate denies (41)
+            huge = client.post("/underwrite", json=self._good_payload(5_000_000)).json()
+            assert huge["decision"] == "denied"
+            assert huge["metadata"]["affordability_gate_applied"] is True
+            assert "41" in huge["adverse_action"]["ecoa_reason_codes"]

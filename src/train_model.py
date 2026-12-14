@@ -12,7 +12,8 @@ are featurized per borrower-account, then labelled by persona:
   - gambling_risk      → default (label 1)
 
 Sensitive attributes for the bias audit: an independent synthetic
-audit group (hash of account_id, balanced across personas).
+audit group (balanced within each persona; see
+_audit group assignment in _build_training_frame).
 Persona cannot be the audit attribute because it determines the
 label by construction. In production this would be a real protected
 attribute like gender/age, collected separately, NEVER used as a
@@ -32,26 +33,22 @@ gambling spend, lower balance), P(default) must not decrease.
 
 from __future__ import annotations
 
-import argparse
 import json
 import pickle
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
 
 import joblib
 import numpy as np
 import pandas as pd
 import shap
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.metrics import classification_report, roc_auc_score
-from sklearn.preprocessing import StandardScaler
 import xgboost as xgb
 
-from .categorizer import TransactionCategorizer, normalize_transactions
+from .categorizer import CategorizerConfig, TransactionCategorizer, normalize_transactions
 from .feature_engineering import compute_features, features_to_dict
-from .schemas import FeatureSummary
 
 # ── Paths ───────────────────────────────────────────────────────────────────
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -118,13 +115,16 @@ PERSONA_LABELS: dict[str, float] = {
 }
 
 
-def _build_training_frame(categorizer: TransactionCategorizer) -> tuple[pd.DataFrame, pd.Series, pd.Series]:
+def _build_training_frame(categorizer: TransactionCategorizer) -> tuple[pd.DataFrame, pd.Series, pd.Series, pd.Series]:
     """
-    Load synthetic transactions, group by persona-account, featurize,
-    and assign default labels.
+    Load synthetic transactions, group by borrower-account, featurize,
+    and assign default labels. Returns (X, y, audit_groups, account_ids).
 
-    For irregular_freelancer we assign labels stochastically
-    (30% positive rate) using a seeded RNG for reproducibility.
+    Labels are assigned **per borrower** (in particular, a freelancer's
+    stochastic label is drawn once per account, not per window), and
+    account_ids are returned so the train/test split can be grouped by
+    borrower — overlapping windows of one borrower must never straddle
+    the split.
     """
     if not DATA_PATH.exists():
         raise FileNotFoundError(
@@ -162,15 +162,12 @@ def _build_training_frame(categorizer: TransactionCategorizer) -> tuple[pd.DataF
     rows: list[dict] = []
     labels: list[float] = []
     sensitive: list[str] = []
+    groups: list[str] = []
 
     # Group normalized txns by account_id (persona)
     by_account: dict[str, list] = {}
     for txn in normalized:
         by_account.setdefault(txn.account_id, []).append(txn)
-
-    # Determine 90-day windows: global date range
-    all_dates = sorted(set(t.transaction_date for t in normalized))
-    min_date, max_date = all_dates[0], all_dates[-1]
 
     # Sliding 90-day windows per borrower account.
     # account_id format: acc_<persona>_<idx> -> persona is the middle part.
@@ -178,50 +175,62 @@ def _build_training_frame(categorizer: TransactionCategorizer) -> tuple[pd.DataF
         parts = account_id.split("_")
         return "_".join(parts[1:-1]) if len(parts) >= 3 else account_id.replace("acc_", "")
 
+    # Independent audit attribute (synthetic stand-in for a protected
+    # attribute such as gender/age band). It must be independent of
+    # persona/label by construction -- persona determines the label, so
+    # using it as the sensitive attribute would make demographic parity
+    # meaningless (always maximally violated). Accounts are assigned
+    # alternately within each persona, so both audit groups contain the
+    # same persona mix and the audit measures the model, not sampling
+    # noise in group composition. In production, replace with the real
+    # protected attribute, collected separately and NEVER used as a
+    # model feature.
+    _audit_assignments: dict[str, str] = {}
+    _persona_counter: dict[str, int] = {}
+    for _acct in by_account:
+        _p = _persona_of(_acct)
+        _n = _persona_counter.get(_p, 0)
+        _audit_assignments[_acct] = "group_a" if _n % 2 == 0 else "group_b"
+        _persona_counter[_p] = _n + 1
+
     def _audit_group(account_id: str) -> str:
-        # Independent audit attribute (synthetic stand-in for a protected
-        # attribute such as gender/age band). It must be independent of
-        # persona/label by construction -- persona determines the label,
-        # so using it as the sensitive attribute would make demographic
-        # parity meaningless (always maximally violated). In production,
-        # replace with the real protected attribute, collected separately
-        # and NEVER used as a model feature.
-        import hashlib
-        return "group_a" if int(hashlib.md5(account_id.encode()).hexdigest(), 16) % 2 == 0 else "group_b"
+        return _audit_assignments[account_id]
 
     for account_id, txns in by_account.items():
         persona = _persona_of(account_id)
+        if persona not in PERSONA_LABELS:
+            raise ValueError(f"Unknown persona {persona!r} for account {account_id!r}")
+        # One label per borrower. Freelancers are stochastic at the
+        # borrower level (30% positive), never re-rolled per window.
+        if persona == "irregular_freelancer":
+            borrower_label = 1.0 if rng.random() < 0.3 else 0.0
+        else:
+            borrower_label = PERSONA_LABELS[persona]
+
         txns_sorted = sorted(txns, key=lambda t: t.transaction_date)
         # Sliding windows: start dates offset by 15 days
         start = txns_sorted[0].transaction_date
         end = txns_sorted[-1].transaction_date
-        n_windows = 0
         cursor = start
-        while cursor + __import__("datetime").timedelta(days=90) <= end:
-            window_end = cursor + __import__("datetime").timedelta(days=90)
+        while cursor + timedelta(days=90) <= end:
+            window_end = cursor + timedelta(days=90)
             window_txns = [t for t in txns_sorted if cursor < t.transaction_date <= window_end]
             if len(window_txns) >= 20:  # minimum density
                 feats = compute_features(window_txns, reference_date=window_end)
                 fd = features_to_dict(feats)
                 rows.append(fd)
-
-                # Label
-                if persona == "irregular_freelancer":
-                    label = 1.0 if rng.random() < 0.3 else 0.0
-                else:
-                    label = PERSONA_LABELS.get(persona, 0.0)
-                labels.append(label)
-
+                labels.append(borrower_label)
                 # Sensitive attribute for audit only (never a feature)
                 sensitive.append(_audit_group(account_id))
-                n_windows += 1
-            cursor += __import__("datetime").timedelta(days=15)
+                groups.append(account_id)
+            cursor += timedelta(days=15)
 
     X_df = pd.DataFrame(rows, columns=FEATURE_NAMES)
     y = pd.Series(labels, name="default")
     sens = pd.Series(sensitive, name="audit_group")
+    grp = pd.Series(groups, name="account_id")
 
-    return X_df, y, sens
+    return X_df, y, sens, grp
 
 
 def train_and_evaluate() -> dict:
@@ -236,17 +245,23 @@ def train_and_evaluate() -> dict:
     """
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
 
-    categorizer = TransactionCategorizer()
+    categorizer = TransactionCategorizer(
+        CategorizerConfig(vocabulary={}, model_path=CAT_PATH)
+    )
     categorizer.load_or_train()
-    X, y, sensitive = _build_training_frame(categorizer)
+    X, y, sensitive, groups = _build_training_frame(categorizer)
 
     print(f"Training samples: {len(X)}")
     print(f"Class distribution: {Counter(y)}")
     print(f"Feature names: {FEATURE_NAMES}")
 
-    X_train, X_test, y_train, y_test, sens_train, sens_test = train_test_split(
-        X, y, sensitive, test_size=0.2, random_state=42, stratify=y
-    )
+    # Group-disjoint split: all windows of a borrower go to exactly one
+    # side, so the test AUC measures generalisation to unseen borrowers.
+    sgkf = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=42)
+    train_idx, test_idx = next(sgkf.split(X, y, groups))
+    X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
+    y_train, y_test = y.iloc[train_idx], y.iloc[test_idx]
+    sens_test = sensitive.iloc[test_idx]
 
     # ── XGBoost with monotonic constraints ─────────────────────────────────
     model = xgb.XGBClassifier(
@@ -274,9 +289,13 @@ def train_and_evaluate() -> dict:
 
     # ── SHAP explainer ──────────────────────────────────────────────────────
     explainer = shap.TreeExplainer(model)
-    # Quick sanity: compute SHAP on a small test slice
+    # Quick sanity: compute SHAP on a small test slice (modern Explainer
+    # call API preferred; shap_values() is deprecatedupstream).
     sample = X_test.iloc[:5]
-    shap_vals = explainer.shap_values(sample)
+    try:
+        shap_vals = explainer(sample).values
+    except Exception:
+        shap_vals = explainer.shap_values(sample)
     # shap_values shape: (n_samples, n_features) for binary XGBoost
     print(f"SHAP values computed: shape={np.array(shap_vals).shape}")
 
@@ -343,6 +362,4 @@ def train_and_evaluate() -> dict:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Train cash-flow underwriting model")
-    args = parser.parse_args()
     train_and_evaluate()

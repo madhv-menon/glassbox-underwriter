@@ -10,13 +10,14 @@ Design principles
   embedded store numbers, truncated text from field-width limits.
 - The classifier must be robust to these variations. We normalize
   descriptions by upper-casing, stripping punctuation, removing
-  common bank-processor prefixes, and extracting features via character
-  and word n-grams.
+  common bank-processor prefixes, and extracting TF-IDF word n-gram
+  features (1-2 grams).
 
-The model is pre-trained on the synthetic-data merchant descriptors
-(see ``train_classifier``) and saved alongside its vocabulary for
-the API to load at startup. If no trained model is available, we fall
-back to rule-based heuristics.
+The model is trained from keyword seed descriptors (see
+``TransactionCategorizer.load_or_train``) and persisted next to the
+project's ``models/`` directory for the API to load at startup. If no
+trained model is available, MCC lookup and keyword heuristics still
+apply.
 """
 
 from __future__ import annotations
@@ -28,8 +29,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-import joblib
-import numpy as np
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
@@ -116,7 +115,7 @@ KEYWORD_MAP = {
     TransactionCategory.GROCERIES: ["GROCERY", "SUPERMARKET", "FOOD MART", "GROCERIES"],
     TransactionCategory.DINING: ["RESTAURANT", "DINER", "EATERY", "TAVERN", "BAR", "GRILL"],
     TransactionCategory.UTILITIES: ["ELECTRIC", "POWER UTILITY", "GAS COMPANY", "WATER DEPT"],
-    TransactionCategory.TRANSPORT: ["GAS STATION", "PARKING", "METRO", "TRANSIT", "SHELL", "EXXON", "MOBILE"],
+    TransactionCategory.TRANSPORT: ["GAS STATION", "PARKING", "METRO", "TRANSIT", "SHELL", "EXXON"],
     TransactionCategory.HEALTH: ["DR.", "MD", "CLINIC", "DENTAL", "HEALTH CENTER", "DOCTOR"],
     TransactionCategory.SHOPPING: ["CLOTHING", "SPORTS AUTHORITY", "DEPARTMENT STORE", "MALL"],
     TransactionCategory.RENT: ["RENT", "HOUSING PAYMENT", "APARTMENT"],
@@ -132,9 +131,17 @@ KEYWORD_MAP = {
 @dataclass
 class CategorizerConfig:
     vocabulary: dict[str, str]  # text-token → category mapping for seeding
-    model_path: Path = Path("models/categorizer.pkl")
+    # Anchored to the project root (not the process CWD) so launching the
+    # API from any directory loads/saves the same categorizer. ``None``
+    # resolves to ``<project_root>/models/categorizer.pkl``.
+    model_path: Optional[Path] = None
     ngram_range: tuple[int, int] = (1, 2)
     max_features: int = 5000
+
+    def resolved_model_path(self) -> Path:
+        if self.model_path is not None:
+            return self.model_path
+        return Path(__file__).resolve().parent.parent / "models" / "categorizer.pkl"
 
 
 class TransactionCategorizer:
@@ -144,7 +151,7 @@ class TransactionCategorizer:
     Usage
     -----
     >>> cat = TransactionCategorizer()
-    >>> cat.load_or_train(seed_descriptors)
+    >>> cat.load_or_train()
     >>> result = cat.categorize("POS PURCHASE SHELL GAS #482")
     """
 
@@ -154,14 +161,15 @@ class TransactionCategorizer:
         self._trained = False
 
     # ── training ───────────────────────────────────────────────────────────
-    def load_or_train(self, seed_data_path: Optional[Path] = None) -> None:
+    def load_or_train(self) -> None:
         """
         Load a pre-trained categorizer if available; otherwise train one
         from seed descriptors in the config vocabulary.
         """
-        if self.config.model_path.exists():
+        model_path = self.config.resolved_model_path()
+        if model_path.exists():
             try:
-                with open(self.config.model_path, "rb") as f:
+                with open(model_path, "rb") as f:
                     self.pipeline = pickle.load(f)
                 self._trained = True
                 return
@@ -187,16 +195,20 @@ class TransactionCategorizer:
             raise ValueError("Need at least two distinct categories to train")
 
         vectorizer = TfidfVectorizer(ngram_range=self.config.ngram_range, max_features=self.config.max_features)
-        clf = LogisticRegression(max_iter=1000, C=10.0, solver="lbfgs", multi_class="multinomial")
+        clf = LogisticRegression(max_iter=1000, C=10.0, solver="lbfgs")
         pipe = Pipeline([("tfidf", vectorizer), ("clf", clf)])
         pipe.fit(X, y)
         self.pipeline = pipe
         self._trained = True
 
-        # Persist
-        self.config.model_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.config.model_path, "wb") as f:
-            pickle.dump(pipe, f)
+        # Persist best-effort: a read-only filesystem must not crash
+        # startup when we already hold a trained in-memory pipeline.
+        try:
+            model_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(model_path, "wb") as f:
+                pickle.dump(pipe, f)
+        except OSError:
+            pass
 
     # ── inference ──────────────────────────────────────────────────────────
     def categorize(self, raw_description: str, mcc: Optional[int] = None) -> TransactionCategory:
@@ -214,9 +226,11 @@ class TransactionCategorizer:
 
         normalized = normalize_description(raw_description)
 
-        # 2. Keyword match (highest priority for gambling risk detection)
+        # 2. Keyword match on word boundaries (highest priority for
+        # gambling risk detection). Boundaries prevent false positives
+        # like "BAR" inside "BARBER" or "RENT" inside "CURRENT".
         for cat, keywords in KEYWORD_MAP.items():
-            if any(kw in normalized for kw in keywords):
+            if any(re.search(r"\b" + re.escape(kw) + r"\b", normalized) for kw in keywords):
                 return cat
 
         # 3. ML model
@@ -247,9 +261,12 @@ def parse_transaction_date(raw_date: str) -> datetime.date:
     """
     Parse a messily-formatted bank date string.
 
-    Tries a set of common formats; raises ValueError if none match.
+    Slash dates are tried DD/MM before MM/DD: ``05/06/2026`` is read
+    day-first (the INR/AA convention, and this engine's default), while
+    ``06/15/2026`` can only be MM/DD and falls through correctly.
+    Raises ValueError if no format matches.
     """
-    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%d-%m-%Y", "%Y/%m/%d", "%d/%m/%Y"):
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y", "%Y/%m/%d"):
         try:
             return datetime.strptime(raw_date, fmt).date()
         except ValueError:

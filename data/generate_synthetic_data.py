@@ -11,7 +11,7 @@ Personas:
 
 import json
 import random
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -44,45 +44,25 @@ RISK_MCCs = {                          # High-risk or gambling-related
 PERSONAS = {
     "stable_salaried": {
         "monthly_net_income": (2500, 8000),
-        "fixed_expenses_pct": (0.45, 0.55),
-        "discretionary_pct": (0.10, 0.20),
-        "expense_consistency": 0.95,          # How consistent expense amounts are
         "transaction_density": 3.5,           # avg txns per day
         "spend_frac": 0.70,
-        "risk_factors": [],
     },
     "irregular_freelancer": {
         "monthly_net_income": (1500, 6000),
-        "fixed_expenses_pct": (0.30, 0.45),
-        "discretionary_pct": (0.20, 0.35),
-        "expense_consistency": 0.70,
         "transaction_density": 2.0,
         "spend_frac": 0.95,
-        "risk_factors": ["income_variability"],
     },
     "over_indebted": {
         "monthly_net_income": (1200, 3500),
-        "fixed_expenses_pct": (0.65, 0.80),
-        "discretionary_pct": (0.05, 0.15),
-        "expense_consistency": 0.90,
         "transaction_density": 5.0,
         "spend_frac": 1.35,
-        "risk_factors": ["high_debt_to_income", "consistent_overdraft"],
     },
     "gambling_risk": {
         "monthly_net_income": (1800, 5000),
-        "fixed_expenses_pct": (0.40, 0.55),
-        "discretionary_pct": (0.15, 0.30),
-        "expense_consistency": 0.60,
         "transaction_density": 4.0,
         "spend_frac": 1.05,
-        "risk_factors": ["gambling_merchant_activity"],
     },
 }
-
-
-def _rand_float(lo, hi):
-    return random.uniform(lo, hi)
 
 
 def _generate_monthly_transactions(
@@ -102,15 +82,6 @@ def _generate_monthly_transactions(
     _m = 7 + month_offset
     _next = datetime(2027, 1, 1) if _m == 12 else datetime(2026, _m + 1, 1)
     days_in_month = (_next - datetime(2026, _m, 1)).days
-    # Target: total debits ≈ net + fixed + discretionary spend; we'll model net + typical spend
-    total_monthly_spend = net_monthly * rng.uniform(0.8, 1.1)
-
-    # Fixed expenses per month
-    fixed_pct = rng.uniform(*persona["fixed_expenses_pct"])
-    fixed_expenses_month = net_monthly * fixed_pct
-    # Discretionary per month
-    disc_pct = rng.uniform(*persona["discretionary_pct"])
-    discretionary_month = net_monthly * disc_pct
 
     # Monthly expense count: realistic account activity (~30-75 debits/mo)
     total_txns = max(30, min(75, int(persona["transaction_density"] * days_in_month * rng.uniform(0.7, 1.1))))
@@ -135,7 +106,7 @@ def _generate_monthly_transactions(
             {
                 "id": f"{persona_key}_{idate.strftime('%Y%m%d')}_{rng.randint(1000, 9999)}",
                 "date": idate.strftime("%Y-%m-%d"),
-                "date_raw": idate.strftime("%m/%d/%Y"),
+                "date_raw": idate.strftime("%d/%m/%Y"),
                 "description": _transaction_description(mcc, "income", rng),
                 "mcc": mcc,
                 "amount": amt,
@@ -155,35 +126,34 @@ def _generate_monthly_transactions(
         date = datetime(2026, 7 + month_offset, day + 1)
 
         # All loop transactions are expenses; income events were added above.
-        if True:
-            # Expense — pick category weighted by persona
-            categories = [k for k in EXPENSE_MCCs if k not in ("gambling", "cash_advance")]
-            # Weight toward risk-relevant categories for certain personas
-            if persona_key == "gambling_risk" and rng.random() < 0.25:
-                cat = "gambling"
-            else:
-                cat = rng.choice(categories)
-            mccs = EXPENSE_MCCs[cat]
-            mcc = rng.choice(mccs)
+        # Expense — pick category weighted by persona
+        categories = [k for k in EXPENSE_MCCs if k not in ("gambling", "cash_advance")]
+        # Weight toward risk-relevant categories for certain personas
+        if persona_key == "gambling_risk" and rng.random() < 0.25:
+            cat = "gambling"
+        else:
+            cat = rng.choice(categories)
+        mccs = EXPENSE_MCCs[cat]
+        mcc = rng.choice(mccs)
 
-            # Determine amount based on category and persona
-            if cat == "rent":
-                amount = round(rng.uniform(800, 1800), 2)
-            elif cat == "utilities":
-                amount = round(rng.uniform(80, 200), 2)
-            elif cat == "groceries":
-                amount = round(rng.uniform(60, 300), 2)
-            elif cat == "dining":
-                amount = round(rng.uniform(30, 150), 2)
-            elif cat == "transport":
-                amount = round(rng.uniform(15, 80), 2)
-            elif cat == "health":
-                amount = round(rng.uniform(50, 400), 2)
-            elif cat == "shopping":
-                amount = round(rng.uniform(40, 250), 2)
-            else:
-                amount = round(rng.uniform(20, 100), 2)
-            sign = -1  # Expenses are negative (debits)
+        # Determine amount based on category and persona
+        if cat == "rent":
+            amount = round(rng.uniform(800, 1800), 2)
+        elif cat == "utilities":
+            amount = round(rng.uniform(80, 200), 2)
+        elif cat == "groceries":
+            amount = round(rng.uniform(60, 300), 2)
+        elif cat == "dining":
+            amount = round(rng.uniform(30, 150), 2)
+        elif cat == "transport":
+            amount = round(rng.uniform(15, 80), 2)
+        elif cat == "health":
+            amount = round(rng.uniform(50, 400), 2)
+        elif cat == "shopping":
+            amount = round(rng.uniform(40, 250), 2)
+        else:
+            amount = round(rng.uniform(20, 100), 2)
+        sign = -1  # Expenses are negative (debits)
 
         # Add gambling risk MCC flag
         is_risk = any(mcc == rm for rm in RISK_MCCs["gambling"]) or any(
@@ -197,7 +167,7 @@ def _generate_monthly_transactions(
             {
                 "id": f"{persona_key}_{date.strftime('%Y%m%d')}_{rng.randint(1000, 9999)}",
                 "date": date.strftime("%Y-%m-%d"),
-                "date_raw": date.strftime("%m/%d/%Y"),  # messy bank format
+                "date_raw": date.strftime("%d/%m/%Y"),  # messy bank format
                 "description": desc,
                 "mcc": mcc,
                 "amount": round(sign * amount, 2),
@@ -291,14 +261,15 @@ def generate_synthetic_dataset(
         for borrower_idx in range(n_persona):
             borrower_id = f"{persona_key}_{borrower_idx + 1:04d}"
             account_id = f"acc_{persona_key}_{borrower_idx + 1:04d}"
-            # 6 months: Jul 2026 (offset 0) to Dec 2026 (offset 5)
+            # 6 months: Jul 2026 (offset 0) to Dec 2026 (offset 5).
+            # One running balance per borrower, carried across months.
+            running_balance = rng.uniform(500, 5000)
             for mo in range(6):
                 txns = _generate_monthly_transactions(
                     persona_key, mo, rng,
                     borrower_id=borrower_id, account_id=account_id,
                 )
-                # Assign balance_after running balance
-                running_balance = rng.uniform(500, 5000)
+                # Continue the borrower's running balance_after chain
                 for tx in txns:
                     running_balance += tx["amount"]  # amount is signed; adding gives change
                     tx["balance_after"] = round(running_balance, 2)
@@ -325,6 +296,7 @@ def generate_synthetic_dataset(
     # Compute summary stats
     summary = {
         "total_transactions": len(deduped),
+        "borrower_count": len({t["account_id"] for t in deduped}),
         "personas": {},
         "date_range": (
             min(t["date"] for t in deduped),
@@ -338,11 +310,12 @@ def generate_synthetic_dataset(
         pk = key
         ptx = [t for t in deduped if t["persona"] == pk]
         summary["personas"][pk] = {
-            "count": len(ptx),
-            "monthly_income_mean": round(
+            "transactions": len(ptx),
+            "borrowers": len({t["account_id"] for t in ptx}),
+            "mean_income_txn_amount": round(
                 np.mean([t["amount"] for t in ptx if t["amount"] > 0]), 2
             ),
-            "monthly_outflow_mean": round(
+            "mean_expense_txn_amount": round(
                 np.mean([-t["amount"] for t in ptx if t["amount"] < 0]), 2
             ),
         }
@@ -359,7 +332,7 @@ def generate_synthetic_dataset(
     with open(OUTPUT_DIR / "synthetic_summary.json", "w") as f:
         json.dump(summary, f, indent=2)
 
-    print(f"[OK] Generated {summary['total_transactions']} transactions across {len(deduped)} borrowers")
+    print(f"[OK] Generated {summary['total_transactions']} transactions across {summary['borrower_count']} borrowers")
     print(f"   Date range: {summary['date_range'][0]} to {summary['date_range'][1]}")
     print(f"   Risk MCCs: {summary['risk_mcc_count']}")
     return summary

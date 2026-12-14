@@ -98,8 +98,15 @@ class Transaction(BaseModel):
     @field_validator("raw_date")
     @classmethod
     def _validate_raw_date(cls, v: str) -> str:
-        """Best-effort validation that raw_date is a parseable date string."""
-        for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%d-%m-%Y", "%Y/%m/%d"):
+        """Best-effort validation that raw_date is a parseable date string.
+
+        Slash dates are validated DD/MM first, then MM/DD: an ambiguous
+        date like 05/06/2026 is interpreted day-first (the default for
+        INR/AA payloads), while 06/15/2026 can only be MM/DD. See
+        ``categorizer.parse_transaction_date`` for the same convention —
+        keep the two in sync.
+        """
+        for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y", "%Y/%m/%d"):
             try:
                 datetime.strptime(v, fmt)
                 return v
@@ -110,6 +117,8 @@ class Transaction(BaseModel):
     @model_validator(mode="after")
     def _check_direction_amount_consistency(self) -> "Transaction":
         """Ensure signed amount matches direction semantics where both given."""
+        if self.amount == 0:
+            raise ValueError("transaction amount must be non-zero")
         if self.direction == Direction.CREDIT and self.amount < 0:
             raise ValueError("credit transaction must have a positive amount")
         if self.direction == Direction.DEBIT and self.amount > 0:
@@ -176,7 +185,10 @@ class UnderwriteRequest(BaseModel):
     monthly_income_declared: Optional[float] = Field(
         None,
         gt=0,
-        description="Declared monthly income (cross-checked vs computed).",
+        description=(
+            "Declared monthly income. Cross-checked against computed "
+            "income; a large mismatch is flagged in the response metadata."
+        ),
     )
     application_date: Optional[date] = Field(
         None,
@@ -191,7 +203,7 @@ class UnderwriteRequest(BaseModel):
                 if t.transaction_date is not None:
                     dates.append(t.transaction_date)
                 else:
-                    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%d-%m-%Y", "%Y/%m/%d", "%d/%m/%Y"):
+                    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y", "%Y/%m/%d"):
                         try:
                             dates.append(datetime.strptime(t.raw_date, fmt).date())
                             break
@@ -223,6 +235,14 @@ class FeatureSummary(BaseModel):
     n_cash_advance_txns_90d: int
     overdraft_count_30d: int
     n_unique_merchants_90d: int
+    # Set by the API layer (not the ML feature extractor): 1 when at least
+    # one balance_after value was present in the 30d window. Adverse-action
+    # balance reasons must not fire on missing data (default 0.0 balances).
+    balance_data_available_30d: int = 1
+    # Proposed-loan EMI as a fraction of estimated monthly income, set by
+    # the API layer from loan_amount_requested / loan_term_months. Used by
+    # the affordability gate, not as a model input feature.
+    emi_to_income_ratio: float = 0.0
 
 
 class ModelScore(BaseModel):
@@ -233,7 +253,11 @@ class ModelScore(BaseModel):
     risk_tier: str = Field(..., description="e.g. 'low', 'medium', 'high'")
     monotonic_violation_check: bool = Field(
         ...,
-        description="True if monotonic constraints were respected during scoring.",
+        description=(
+            "True when the runtime spot-check found no monotonicity "
+            "violation (perturbing expense_ratio_30d upward did not "
+            "decrease P(default)). Inconclusive checks report False."
+        ),
     )
 
 
@@ -295,6 +319,7 @@ class UnderwriteResponse(BaseModel):
                     "probability_of_default": 0.82,
                     "credit_score": 410,
                     "risk_tier": "high",
+                    "monotonic_violation_check": True,
                 },
                 "features": {
                     "total_income_30d": 2500.0,

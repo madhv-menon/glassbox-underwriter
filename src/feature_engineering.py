@@ -18,7 +18,7 @@ Feature philosophy
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import date, timedelta
 from typing import Optional
 
 import numpy as np
@@ -70,6 +70,7 @@ def compute_window_features(
             "overdraft_count": 0,
             "avg_daily_balance": 0.0,
             "min_balance": 0.0,
+            "has_balance_data": 0,
         }
 
     income = window[window["amount"] > 0]["amount"].sum()
@@ -81,6 +82,20 @@ def compute_window_features(
     # Overdraft proxy: balance_after < 0 (if available)
     balances = window["balance_after"].dropna()
     overdraft_count = int((balances < 0).sum()) if not balances.empty else 0
+    # Daily balance = last balance_after of each day (a per-transaction
+    # mean would overweight days with many transactions).
+    if not balances.empty:
+        daily_last = (
+            window.dropna(subset=["balance_after"])
+            .sort_values("transaction_date")
+            .groupby("transaction_date")["balance_after"]
+            .last()
+        )
+        avg_daily_balance = float(daily_last.mean())
+        min_balance = float(daily_last.min())
+    else:
+        avg_daily_balance = 0.0
+        min_balance = 0.0
 
     income_days = window[window["amount"] > 0]["transaction_date"].nunique()
 
@@ -95,8 +110,9 @@ def compute_window_features(
         "n_cash_advance": int(len(cash_adv)),
         "unique_merchants": int(window["clean_description"].nunique()) if "clean_description" in window else 0,
         "overdraft_count": overdraft_count,
-        "avg_daily_balance": float(balances.mean()) if not balances.empty else 0.0,
-        "min_balance": float(balances.min()) if not balances.empty else 0.0,
+        "avg_daily_balance": avg_daily_balance,
+        "min_balance": min_balance,
+        "has_balance_data": int(not balances.empty),
     }
 
 
@@ -106,8 +122,11 @@ def compute_income_volatility(
     """
     Income coefficient of variation (std / mean) over the window.
 
-    Uses daily-aggregated income. If fewer than 2 income days,
-    returns 1.0 (maximum instability) as a conservative default.
+    Uses daily-aggregated income. With fewer than 2 income days in the
+    window, the lookback widens to 90 days before giving up: a single
+    monthly payday inside 30 days is not evidence of instability
+    (return 0.0; income frequency itself is captured separately by
+    ``n_income_days_30d``). No income at all returns 1.0.
     """
     window = _window_transactions(df, reference_date, days)
     income_df = window[window["amount"] > 0]
@@ -116,7 +135,11 @@ def compute_income_volatility(
 
     daily_income = income_df.groupby("transaction_date")["amount"].sum()
     if len(daily_income) < 2:
-        return 1.0
+        wide = _window_transactions(df, reference_date, max(days, 90))
+        wide_income = wide[wide["amount"] > 0]
+        daily_income = wide_income.groupby("transaction_date")["amount"].sum()
+        if len(daily_income) < 2:
+            return 0.0 if len(daily_income) == 1 else 1.0
 
     mean = daily_income.mean()
     if mean == 0:
@@ -138,7 +161,7 @@ def compute_expense_ratio(df: pd.DataFrame, reference_date, days: int = 30) -> f
 
 def compute_features(
     transactions: list[TransactionNormalized],
-    reference_date: Optional[object] = None,
+    reference_date: Optional[date] = None,
 ) -> FeatureSummary:
     """
     Compute the full 18-feature set used for model scoring.
@@ -173,6 +196,7 @@ def compute_features(
             n_cash_advance_txns_90d=0,
             overdraft_count_30d=0,
             n_unique_merchants_90d=0,
+            balance_data_available_30d=0,
         )
 
     # Build DataFrame
@@ -218,6 +242,7 @@ def compute_features(
         n_cash_advance_txns_90d=w90["n_cash_advance"],
         overdraft_count_30d=w30["overdraft_count"],
         n_unique_merchants_90d=w90["unique_merchants"],
+        balance_data_available_30d=w30["has_balance_data"],
     )
 
 

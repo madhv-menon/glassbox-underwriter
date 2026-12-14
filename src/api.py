@@ -23,7 +23,6 @@ from typing import Optional
 
 import joblib
 import numpy as np
-import shap
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
@@ -47,6 +46,15 @@ MODELS_DIR = PROJECT_ROOT / "models"
 MODEL_PATH = MODELS_DIR / "xgboost_model.joblib"
 EXPLAINER_PATH = MODELS_DIR / "shap_explainer.pkl"
 FEATURE_NAMES_PATH = MODELS_DIR / "feature_names.json"
+
+# Affordability gate policy (post-model, deterministic): the proposed
+# loan's equated monthly instalment (EMI) is compared with estimated
+# monthly income. EMI uses a standard amortising-payment formula at an
+# assumed 12% p.a. rate — a policy assumption, documented here and in
+# the README, since the request carries no interest rate.
+ASSUMED_ANNUAL_RATE = 0.12
+EMI_RATIO_MANUAL_REVIEW = 0.50   # above: an approval becomes manual_review
+EMI_RATIO_DENY = 0.75            # above: denied regardless of model score
 
 # ── Global model state ──────────────────────────────────────────────────────
 _model = None
@@ -95,15 +103,22 @@ def _compute_shap_dict(feature_vector: np.ndarray) -> dict[str, float]:
         return {name: 0.0 for name in _feature_names}
 
     try:
-        shap_vals = _explainer.shap_values(feature_vector)
-        # Handle different SHAP output shapes across versions
-        arr = np.array(shap_vals)
+        # Prefer the modern Explainer call API (``shap_values`` is
+        # deprecated); fall back to it for older SHAP versions.
+        try:
+            arr = np.array(_explainer(feature_vector).values)
+        except Exception:
+            arr = np.array(_explainer.shap_values(feature_vector))
+        # Normalise the output shapes seen across SHAP versions/classes
         if arr.ndim == 3:
-            # (n_samples, n_features, n_classes) or (n_classes, n_samples, n_features)
-            # For binary XGBoost typically shape (1, n_features) or (n_samples, n_features)
-            arr = arr[0] if arr.shape[0] == len(_feature_names) else arr[:, :, 1]
-            if arr.ndim == 2:
+            if arr.shape[1] == len(_feature_names) and arr.shape[2] == 2:
+                arr = arr[0, :, 1]          # (samples, features, classes)
+            elif arr.shape[0] == 2 and arr.shape[2] == len(_feature_names):
+                arr = arr[1]                # (classes, samples, features)
+            elif arr.shape[0] == len(_feature_names):
                 arr = arr[0]
+            else:
+                arr = arr.reshape(-1, len(_feature_names))[0]
         elif arr.ndim == 2 and arr.shape[0] > 1:
             arr = arr[-1]  # positive class
         elif arr.ndim == 2 and arr.shape[1] == 1:
@@ -210,9 +225,39 @@ async def underwrite(req: UnderwriteRequest) -> UnderwriteResponse:
     except Exception as e:
         raise HTTPException(status_code=422, detail=f"Transaction normalization failed: {e}")
 
+    # All supplied transactions must belong to the account being
+    # underwritten; pooling foreign accounts would corrupt the features.
+    if any(txn.account_id != req.account_id for txn in normalized):
+        raise HTTPException(
+            status_code=422,
+            detail="transactions contain account_ids other than the requested account_id",
+        )
+
     # ── 2. Feature engineering ─────────────────────────────────────────────
     app_date = req.application_date
+    latest_txn_date = max(txn.transaction_date for txn in normalized)
+    if (app_date - latest_txn_date).days > 30:
+        raise HTTPException(
+            status_code=422,
+            detail="application_date is more than 30 days after the latest transaction",
+        )
     features: FeatureSummary = compute_features(normalized, reference_date=app_date)
+
+    # ── 2b. Affordability inputs (loan size actually enters the decision) ──
+    computed_monthly_income = max(
+        features.total_income_30d, features.total_income_90d / 3.0
+    )
+    estimated_monthly_income = computed_monthly_income or (req.monthly_income_declared or 0.0)
+    r = ASSUMED_ANNUAL_RATE / 12.0
+    emi = req.loan_amount_requested * r / (1.0 - (1.0 + r) ** -req.loan_term_months)
+    emi_ratio = (emi / estimated_monthly_income) if estimated_monthly_income > 0 else float("inf")
+    features.emi_to_income_ratio = min(emi_ratio, 9.99)
+    declared_variance = None
+    if req.monthly_income_declared and computed_monthly_income > 0:
+        declared_variance = (
+            abs(req.monthly_income_declared - computed_monthly_income)
+            / computed_monthly_income
+        )
 
     # ── 3. Model scoring ───────────────────────────────────────────────────
     feature_dict = features_to_dict(features)
@@ -236,7 +281,7 @@ async def underwrite(req: UnderwriteRequest) -> UnderwriteResponse:
         prob_perturbed = float(_model.predict_proba(X_perturbed)[0, 1])
         monotonic_ok = prob_perturbed >= prob_default - 1e-9
     except Exception:
-        pass
+        monotonic_ok = False  # inconclusive checks must not report success
 
     score = ModelScore(
         probability_of_default=prob_default,
@@ -256,6 +301,19 @@ async def underwrite(req: UnderwriteRequest) -> UnderwriteResponse:
         decision = "manual_review"
     else:
         decision = "denied"
+
+    # Affordability gate: a payment the applicant cannot carry is denied
+    # even with a clean model score, and a heavy payment demotes an
+    # approval to manual review. The EMI ratio is in ``features`` and, on
+    # denial, surfaces as adverse-action reason 41 when triggered.
+    affordability_applied = False
+    if emi_ratio > EMI_RATIO_DENY:
+        if decision != "denied":
+            affordability_applied = True
+        decision = "denied"
+    elif emi_ratio > EMI_RATIO_MANUAL_REVIEW and decision == "approved":
+        affordability_applied = True
+        decision = "manual_review"
 
     # ── 6. Adverse action report (on denial) ───────────────────────────────
     adverse_action = None
@@ -282,5 +340,16 @@ async def underwrite(req: UnderwriteRequest) -> UnderwriteResponse:
             "n_transactions_processed": len(normalized),
             "model_version": "1.0.0",
             "decision_thresholds": {"approved_below": 0.35, "denied_above": 0.60},
+            "estimated_monthly_income": round(estimated_monthly_income, 2),
+            "monthly_emi_estimated": round(emi, 2),
+            "emi_to_income_ratio": round(min(emi_ratio, 9.99), 4),
+            "affordability_rate_assumed_pa": ASSUMED_ANNUAL_RATE,
+            "affordability_gate_applied": affordability_applied,
+            "declared_income_variance": (
+                round(declared_variance, 4) if declared_variance is not None else None
+            ),
+            "income_declaration_mismatch": (
+                declared_variance > 0.5 if declared_variance is not None else None
+            ),
         },
     )

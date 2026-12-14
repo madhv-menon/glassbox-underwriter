@@ -16,8 +16,8 @@ Design principles
 -----------------
 1. **Deterministic**: Same SHAP values + same features → same codes.
    No randomness, no LLM paraphrasing.
-2. **Principal-factor ordering**: Reasons are ranked by absolute
-   SHAP contribution, capped at 4 (per Reg B guidance).
+2. **Principal-factor ordering**: Reasons are ranked by strongest
+   positive SHAP contribution, capped at 4 (per Reg B guidance).
 3. **Threshold-aware**: A feature only becomes an adverse reason
    if its actual value is in the "adverse" region (e.g. expense_ratio
    > 0.8). A negative SHAP from a benign feature value never
@@ -69,6 +69,10 @@ commonly referenced in ECOA adverse action notices:
     36 — Expense ratio exceeds sustainable level
     37 — Insufficient transaction history
     38 — Net cash flow negative over review period
+    39 — Liquidity buffer inadequate (low minimum balance)
+    40 — No recent income credits identified
+    41 — Proposed loan payment exceeds affordable limit
+    42 — Overall cash-flow profile indicates elevated repayment risk
 
   RBI Digital Lending Guidelines equivalents (DLG codes):
     DLG-01 — Debt-service capacity insufficient
@@ -84,9 +88,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
-from typing import Optional
-
-import numpy as np
 
 from .schemas import (
     AdverseActionReport,
@@ -180,14 +181,16 @@ REASON_REGISTRY: list[ReasonCode] = [
     ),
     ReasonCode(
         key="low_min_balance",
-        ecoa_code="34",
+        ecoa_code="39",
         rbi_code="DLG-04",
         plain_text=(
             "Your account balance fell to very low levels during the "
             "review period, indicating a limited liquidity buffer."
         ),
         feature_name="min_balance_30d",
-        trigger_fn=lambda f: f.min_balance_30d < 100,
+        # Only fire when balance data was actually supplied; missing
+        # balances default to 0.0 and must not become a false reason.
+        trigger_fn=lambda f: f.balance_data_available_30d == 1 and f.min_balance_30d < 100,
         severity_hint="high",
     ),
     ReasonCode(
@@ -228,7 +231,7 @@ REASON_REGISTRY: list[ReasonCode] = [
     ),
     ReasonCode(
         key="no_income_days",
-        ecoa_code="32",
+        ecoa_code="40",
         rbi_code="DLG-02",
         plain_text=(
             "No income credits were identified in the recent review "
@@ -238,7 +241,38 @@ REASON_REGISTRY: list[ReasonCode] = [
         trigger_fn=lambda f: f.n_income_days_30d == 0,
         severity_hint="high",
     ),
+    ReasonCode(
+        # Set by the api layer from loan_amount_requested / loan_term_months
+        # (proposed EMI vs estimated monthly income). Not a model feature.
+        key="affordability",
+        ecoa_code="41",
+        rbi_code="DLG-01",
+        plain_text=(
+            "The proposed loan payment is too large relative to your "
+            "verified monthly income."
+        ),
+        feature_name="emi_to_income_ratio",
+        trigger_fn=lambda f: f.emi_to_income_ratio > 0.75,
+        severity_hint="critical",
+    ),
+    ReasonCode(
+        # Never threshold-triggered; used only when a denial has no
+        # specific triggered reason, so the notice never asserts a
+        # factor that is not true of this applicant.
+        key="overall_risk",
+        ecoa_code="42",
+        rbi_code="DLG-06",
+        plain_text=(
+            "Your overall cash-flow profile indicates elevated "
+            "repayment risk based on the information available."
+        ),
+        feature_name="net_cash_flow_90d",
+        trigger_fn=lambda f: False,
+        severity_hint="medium",
+    ),
 ]
+
+_SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 
 # Feature → primary reason key (for SHAP mapping)
 FEATURE_TO_REASON: dict[str, str] = {
@@ -255,6 +289,7 @@ FEATURE_TO_REASON: dict[str, str] = {
     "n_income_days_30d": "no_income_days",
     "total_expense_30d": "expense_ratio",
     "avg_daily_balance_30d": "low_min_balance",
+    "emi_to_income_ratio": "affordability",
 }
 
 REASON_BY_KEY: dict[str, ReasonCode] = {r.key: r for r in REASON_REGISTRY}
@@ -278,15 +313,16 @@ def map_shap_to_reasons(
     2. For each feature in rank order, check if its mapped reason
        is triggered by the actual feature value.
     3. Collect up to ``max_reasons`` distinct reasons.
-    4. If no SHAP-triggered reasons are found but the decision is
-       adverse, fall back to any triggered reasons from the full
-       registry (ordered by severity).
+    4. Remaining slots are filled with other triggered reasons,
+       ordered by severity (critical > high > medium), registry order
+       breaking ties.
 
     Deterministic: tie-breaking uses feature-name lexicographic order.
     """
     if not shap_values:
-        # No SHAP — fall back to threshold triggers in registry order
+        # No SHAP — fall back to threshold triggers, severity-ordered
         triggered = [r for r in REASON_REGISTRY if r.is_triggered(features)]
+        triggered.sort(key=lambda r: _SEVERITY_RANK.get(r.severity_hint, 3))
         return triggered[:max_reasons]
 
     # Rank by SHAP desc, then feature name for determinism
@@ -308,9 +344,13 @@ def map_shap_to_reasons(
         if len(reasons) >= max_reasons:
             break
 
-    # Fallback: if SHAP didn't produce enough, fill with remaining triggered
+    # Fallback: if SHAP didn't produce enough, fill with remaining
+    # triggered reasons, severity-ordered (registry order breaks ties).
     if len(reasons) < max_reasons:
-        for r in REASON_REGISTRY:
+        fill_order = sorted(
+            REASON_REGISTRY, key=lambda r: _SEVERITY_RANK.get(r.severity_hint, 3)
+        )
+        for r in fill_order:
             if r.key not in seen_keys and r.is_triggered(features):
                 reasons.append(r)
                 seen_keys.add(r.key)
@@ -339,17 +379,19 @@ def build_adverse_action_report(
     reasons = map_shap_to_reasons(shap_values, features, max_reasons=4)
 
     if not reasons:
-        # Edge case: denied but no specific reason triggered.
-        # Use a generic insufficiency reason to satisfy the regulatory
-        # requirement for at least one stated reason.
-        fallback = REASON_BY_KEY["insufficient_income"]
-        reasons = [fallback]
+        # Edge case: denied but no specific reason triggered. Use a
+        # generic overall-profile reason rather than asserting a
+        # factor that is not true of this applicant.
+        reasons = [REASON_BY_KEY["overall_risk"]]
 
     primary = reasons[0]
     secondary = reasons[1:]
 
-    ecoa_codes = [r.ecoa_code for r in reasons]
-    rbi_codes = [r.rbi_code for r in reasons]
+    # Several distinct reasons can share a regulatory code (e.g. three
+    # separate capacity reasons all map to DLG-01). The plain-language
+    # reasons stay distinct; the code lists are de-duplicated.
+    ecoa_codes = list(dict.fromkeys(r.ecoa_code for r in reasons))
+    rbi_codes = list(dict.fromkeys(r.rbi_code for r in reasons))
 
     explanation_parts = [
         f"Your application was declined. The principal reason was: {primary.plain_text}"

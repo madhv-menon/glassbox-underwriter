@@ -66,6 +66,15 @@ Production-grade MVP of a cash-flow-based credit underwriting system with **Expl
 | 0.35 – 0.60      | Manual review   |
 | ≥ 0.60           | Denied (+ report) |
 
+After scoring, an **affordability gate** uses the requested loan: the
+estimated EMI (amortising payment at an assumed 12% p.a. — the request
+carries no rate) is compared with estimated monthly income. EMI/income
+> 0.75 denies regardless of model score (adverse-action reason 41);
+> 0.50 demotes an approval to manual review. Declared income is
+cross-checked against computed income and flagged in `metadata`.
+Slash dates are read **DD/MM first** (`05/06/2026` = 5 June); a first
+component ≤ 12 with day > 12 still falls back to MM/DD.
+
 ---
 
 ## Setup
@@ -104,13 +113,17 @@ Verified training run (1,400 samples from 200 synthetic borrowers):
 
 | Metric | Value |
 |---|---|
-| Test AUC | 0.955 |
-| Demographic parity difference | 0.069 (< 0.20 threshold) |
-| Equalized odds difference | 0.060 (< 0.20 threshold) |
+| Test AUC | 0.952 |
+| Demographic parity difference | 0.018 (< 0.20 threshold) |
+| Equalized odds difference | 0.074 (< 0.20 threshold) |
 
-End-to-end decisions on held-out synthetic borrowers (10 per persona):
+The split is **group-disjoint by borrower** (`StratifiedGroupKFold` on
+account_id): overlapping windows of one borrower never straddle
+train/test, and each borrower's label is assigned once at borrower
+level. End-to-end decisions on synthetic borrowers from the generated
+dataset (10 per persona, ₹12,000 / 12-month loan) through the API:
 stable_salaried 10/10 approved · over_indebted 10/10 denied ·
-gambling_risk 8 denied + 2 manual_review · irregular_freelancer mixed
+gambling_risk 9 denied + 1 manual_review · irregular_freelancer mixed
 (as designed — its labels are stochastic).
 
 > Windows note: if `python` points to Python 2.7 on your machine, use
@@ -119,7 +132,7 @@ gambling_risk 8 denied + 2 manual_review · irregular_freelancer mixed
 ### Run the API
 
 ```bash
-uvicorn src.api:app --host 0.0.0.0 --port 8000 --reload
+python -m uvicorn src.api:app --host 0.0.0.0 --port 8000 --reload
 ```
 
 API docs available at `http://localhost:8000/docs` (Swagger UI).
@@ -127,7 +140,7 @@ API docs available at `http://localhost:8000/docs` (Swagger UI).
 ### Run tests
 
 ```bash
-pytest tests/test_pipeline.py -v
+python -m pytest tests/test_pipeline.py -v
 ```
 
 ---
@@ -158,7 +171,7 @@ curl -X POST http://localhost:8000/underwrite \
 {
   "borrower_id": "borrower_001",
   "account_id": "acc_001",
-  "loan_amount_requested": 50000,
+  "loan_amount_requested": 10000,
   "loan_term_months": 12,
   "monthly_income_declared": 3500,
   "transactions": [
@@ -197,7 +210,7 @@ curl -X POST http://localhost:8000/underwrite \
 EOF
 ```
 
-**Approved response (abbreviated):**
+**Approved response (measured from this payload; abbreviated):**
 
 ```json
 {
@@ -205,8 +218,8 @@ EOF
   "account_id": "acc_001",
   "decision": "approved",
   "score": {
-    "probability_of_default": 0.12,
-    "credit_score": 784,
+    "probability_of_default": 0.0027,
+    "credit_score": 848,
     "risk_tier": "low",
     "monotonic_violation_check": true
   },
@@ -214,15 +227,15 @@ EOF
     "total_income_30d": 3500.0,
     "total_expense_30d": 225.0,
     "expense_ratio_30d": 0.064,
-    "income_volatility_30d": 1.0
+    "income_volatility_30d": 0.0
   },
   "explanations": [
     {
-      "feature": "expense_ratio_30d",
+      "feature": "avg_daily_balance_30d",
       "direction": "negative",
-      "shap_value": -0.18,
+      "shap_value": -1.4175,
       "ecoa_reason_code": null,
-      "description": "SHAP contribution: -0.1800"
+      "description": "SHAP contribution: -1.4175"
     }
   ],
   "adverse_action": null
