@@ -77,6 +77,22 @@ component ≤ 12 with day > 12 still falls back to MM/DD.
 
 ---
 
+## Media
+
+![Underwriting pipeline architecture](media/architecture.png)
+
+![API decisions by borrower persona](media/persona_decisions.png)
+
+![Fairness audit](media/fairness_audit.png)
+
+Regenerate all assets (needs trained model + synthetic data for the live panels):
+
+```bash
+python media/generate_media.py
+```
+
+---
+
 ## Setup
 
 ### Prerequisites
